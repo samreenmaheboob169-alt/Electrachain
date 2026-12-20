@@ -1,0 +1,6 @@
+{
+  "name": "ElectraChain - Blockchain-Based Secure Online Voting System",
+  "description": "Secure, tamper-evident online voting and election tracking platform featuring cryptographic verification, voter ID validation, anonymous ballot separation, and real-time blockchain ledger auditing.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

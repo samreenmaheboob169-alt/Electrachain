@@ -1,0 +1,429 @@
+ELECTRACHAIN
+Blockchain-Based Secure Online Voting System
+PRODUCT REQUIREMENTS DOCUMENT
+Version 1.0  |  15 December 2026
+CORE PRESERVATION RULE
+Add all requested capabilities to the existing application. Do not remove, replace, redesign, or break any existing feature.
+
+ Document control
+Item	Details
+Product	ElectraChain – Blockchain-Based Secure Online Voting System
+Document type	Full Product Requirements Document (PRD)
+Version	1.0
+Purpose	Specify additive enhancements to the existing ElectraChain website
+Primary constraint	Preserve all existing pages, features, workflows, design identity and blockchain functionality
+Status	Requirements baseline for implementation and testing
+
+1. Executive summary
+ElectraChain is an existing blockchain-based online voting application. The requested enhancement is to make the voter journey clearer, more secure and more complete by adding verified registration, voter ID document upload, gender, face matching with blink-based liveness detection, mobile OTP during voting, valid constituency checks, trustworthy election scheduling, real SMS/email notifications, anonymous blockchain voting and downloadable voting receipts.
+This PRD is based on the existing application as shown in the supplied screenshots and the requested additions. It is an enhancement specification, not permission to rebuild the product from scratch.
+2. Product goals
+•	Make every important voter-facing step understandable and guided.
+•	Verify the voter's identity using submitted voter ID information and a live face check.
+•	Require a fresh, time-limited OTP sent to the registered mobile number during voting.
+•	Show elections only when supported by verified official data or authorized administrator records.
+•	Check constituency and election eligibility before presenting a ballot.
+•	Keep voter identity separate from the anonymous ballot.
+•	Connect successful votes to the existing blockchain implementation.
+•	Generate a privacy-preserving receipt and send genuine confirmation notifications.
+•	Preserve all existing features and visual identity.
+3. Scope
+3.1 In scope
+•	Voter registration with personal details, gender, voter ID number, constituency and contact information.
+•	Voter ID upload, preview, OCR-assisted extraction and mismatch review.
+•	Mobile number and email verification.
+•	Live camera face capture, face comparison and blink/liveness detection.
+•	Mandatory voting-time OTP to the registered and verified mobile number.
+•	Election data ingestion or authorized administrator election creation.
+•	Constituency validation and voter-election eligibility checks.
+•	Candidate display, ballot confirmation and duplicate-vote prevention.
+•	Integration with the existing blockchain ledger and explorer.
+•	Digital PDF receipt with QR-based authenticity verification.
+•	Real SMS/email notifications and delivery tracking.
+•	Voter and administrator dashboard additions.
+•	Audit logging, security controls, error handling and regression testing.
+3.2 Out of scope unless separately approved
+•	Claiming that a prototype is approved for official government elections.
+•	Replacing the existing blockchain architecture or rebuilding the application in a different framework.
+•	Inventing election dates, candidates, constituencies or official results.
+•	Publishing voter identity, biometric information, OTPs or vote choices on a public blockchain.
+•	Treating a simulated SMS, email, face scan or blockchain confirmation as a real successful operation.
+4. Existing application features to preserve
+The following items are visible in the supplied screenshots. They must remain available and functional. The implementation team must inspect the source code to identify any additional existing features not visible in the screenshots.
+•	ElectraChain application branding and Secure Remote Voting & Audit Protocol identity.
+•	POS-Ledger / Proof-of-Stake ledger interface.
+•	Citizen Guide.
+•	Demo Persona selection.
+•	Language selection (shown as HI in the screenshots).
+•	Light/dark theme control.
+•	User profile and account/navigation controls.
+•	Decentralized Block Explorer.
+•	Mined Blocks view.
+•	Solidity Contract view.
+•	Blockchain cryptographic integrity status and tamper-proof indicator.
+•	Simulate Block Tamper (Demo Attack) control.
+•	Chain summary information, including chain height, total ballot transactions, consensus algorithm and mining difficulty where currently implemented.
+•	Cryptographic Chain Visualization, including Genesis Block and subsequent blocks.
+•	Ledger Block Registry.
+•	Block hash, previous hash, Merkle root, nonce, difficulty and timestamp inspection.
+•	Anonymous ballot transactions and transaction payload inspection.
+•	Existing testnet node status, chain ID and consensus information.
+Preservation rule: do not remove or silently change these features. If a current feature contains a bug, report it separately and obtain approval before making a behavior-changing fix.
+5. User roles
+Role	Responsibilities / permissions
+Voter	Register, verify contact details, upload voter ID, complete identity checks, view eligible elections, vote once per election, view receipts and notification history.
+Election administrator	Create/import and verify election records, manage schedules, constituencies and candidates, monitor election status and authorized reports.
+Verification officer	Review flagged voter ID or identity mismatches and record decisions, subject to role-based permissions.
+System administrator	Manage configuration, integrations, user roles, security settings, audit logs and operational health.
+Public/observer (if enabled)	Inspect only privacy-safe blockchain and election information; cannot access voter identity or secret ballot data.
+
+6. Functional requirements
+6.1 Voter registration
+The registration flow must collect the following information:
+•	Full legal name.
+•	Date of birth.
+•	Gender: Male, Female, Other, Prefer not to say. The product owner may decide whether this field is mandatory; it must not be used to restrict voting eligibility.
+•	Voter ID number.
+•	State and district.
+•	Constituency.
+•	Mobile number.
+•	Email address.
+•	Voter ID document upload.
+•	Consent for identity verification and processing of relevant personal data.
+Validation and behavior:
+•	Validate required fields, date formats, contact formats and allowed file types.
+•	Do not assume that every voter ID begins with 'IND'. Accept the applicable valid format based on authoritative rules/data, including supported alphabetic prefixes.
+•	Do not rely on a regular expression alone as proof that a voter ID is genuine.
+•	Check for duplicate voter registration using protected identifiers and appropriate matching rules.
+•	Verify mobile ownership using an SMS OTP and email ownership using a verification link or email OTP.
+•	Show clear progress and explain any failed validation without exposing sensitive details.
+•	Do not activate a voter account as verified until required checks are complete.
+6.2 Voter ID document upload and validation
+•	Allow approved formats such as JPG, JPEG, PNG and PDF, with configurable file-size limits.
+•	Show a preview and allow the voter to replace an incorrect upload before submission.
+•	Store documents in private, access-controlled storage; never expose public file URLs.
+•	Use OCR to extract available voter ID number and relevant identity fields.
+•	Compare extracted information with the registration form and flag discrepancies.
+•	Where an authorized electoral verification service is available, validate the voter record against that service.
+•	If no official verification integration exists, mark the record as pending/manual review; do not label it officially verified.
+•	Record verification status, reviewer, timestamp and reason without placing the document on-chain.
+6.3 Face enrollment and voting-time face verification
+At enrollment, the system should obtain a live face capture and, where technically and legally permitted, create a protected biometric reference for later comparison with the photograph extracted from the uploaded voter ID.
+At voting time:
+•	Open the device camera only after the voter grants permission and selects an eligible election.
+•	Guide the voter to position their face in the capture area.
+•	Detect whether exactly one usable face is present.
+•	Perform liveness checks, including a blink challenge; use additional anti-spoofing checks where supported.
+•	Compare the live capture with the voter ID photograph or the securely enrolled reference derived from it.
+•	Apply a tested confidence threshold and provide a clear pass, retry or manual-review outcome.
+•	Block ballot access if identity verification fails or remains inconclusive.
+•	Rate-limit attempts and flag suspicious repeated failures.
+•	Provide an accessible, secure manual verification route for users who cannot complete automated face checks.
+Privacy and fairness: biometric matching can produce false rejections and false matches. Do not treat a blink alone as proof of liveness. Obtain informed consent, minimize retention, protect templates and images, test performance across varied users and lighting, and provide a documented alternative review process.
+6.4 Mobile number verification and voting OTP
+The mobile number must first be verified during registration. During each voting authentication flow, the backend must generate a fresh one-time security code and send it by real SMS to that verified number.
+•	Generate a cryptographically secure six-digit OTP on the server.
+•	Send it only to the verified mobile number associated with the authenticated voter account.
+•	Require OTP entry after successful face and liveness verification and before ballot access.
+•	Use a configurable short expiry period (default proposal: five minutes).
+•	Allow resend only after a cooldown and within a rate limit.
+•	Limit incorrect attempts and temporarily lock or step up verification after repeated failures.
+•	Invalidate the OTP after successful use, expiry, replacement or session termination.
+•	Store only a secure OTP hash or equivalent protected representation; never log or display the OTP.
+•	Do not permit changing the destination mobile number within the voting flow.
+•	If SMS delivery fails, do not claim the voter has been authenticated; provide a safe retry/support path.
+A registration OTP is not a voting OTP. A new OTP is required for every voting authentication session. OTP verification must be tied to the voter, election, session and expiry window to prevent replay.
+6.5 Email verification
+•	Send a verification link or email OTP to the supplied email address.
+•	Mark the email verified only after successful confirmation.
+•	Provide resend and expiry handling.
+•	Use the verified email for election notices and receipt delivery.
+•	Do not treat a syntactically valid email address as proof that the user controls it.
+6.6 Election information and scheduling
+The application must explain where election information comes from. It must not invent or hardcode future elections and present them as real.
+Supported data methods:
+•	Official integration: use an authorized API, data feed or approved import from the relevant election authority when access is available.
+•	Administrator-managed records: where no authorized feed is available, an authorized administrator may create/import election records using verified official source material.
+•	Display the source/reference, verification state and last synchronization/update timestamp.
+•	If data is stale, unavailable or unverified, label it clearly and do not present it as confirmed.
+Each election record should include:
+•	Election ID and name.
+•	Election type (for example, assembly, parliamentary, local-body or internal/demo election).
+•	Jurisdiction: country/state/district/constituency as applicable.
+•	Official source/reference and verification status.
+•	Notification/publication date, if available.
+•	Voting start date/time and end date/time, including timezone.
+•	Candidate list and candidate eligibility/approval status.
+•	Election status: Draft, Pending Verification, Upcoming, Scheduled, Active, Completed, Cancelled.
+•	Created/updated by and timestamps.
+Only verified, published and eligible election records may be shown as confirmed elections. Clearly label internal demo elections as DEMO and keep them separate from real public election information.
+6.7 Constituency validation and eligibility
+•	Use an authoritative voter record or approved verified source to determine the voter's constituency wherever possible.
+•	Validate that the election covers the voter's constituency.
+•	Show only elections for which the voter is eligible.
+•	Do not let a voter freely edit their constituency during voting to bypass eligibility.
+•	If official constituency verification is unavailable, mark the record as pending verification and do not claim authoritative validation.
+•	Check election status and voting window using server time and the election's configured timezone.
+•	Check that the voter has not already cast a ballot in that election.
+6.8 Candidate and ballot presentation
+•	Display only approved candidates associated with the selected verified election and constituency.
+•	Show candidate details from the authorized election record.
+•	Allow the voter to select the permitted number of candidates according to the election configuration.
+•	Show a confirmation screen before final submission.
+•	Explain that a submitted ballot cannot be edited or withdrawn, subject to the approved election rules.
+•	Do not include voter identity or personal contact details in the ballot payload.
+6.9 Complete voting workflow
+1.	Voter logs in using the existing authentication flow.
+2.	Voter selects an eligible election.
+3.	Backend checks account status, election status, constituency and prior-vote status.
+4.	Camera opens after permission is granted.
+5.	System captures the live face and performs liveness checks, including blink challenge.
+6.	System matches the live face to the voter ID photograph/enrolled reference.
+7.	After successful identity verification, backend sends a fresh OTP to the verified registered mobile number.
+8.	Voter enters the OTP; backend validates it, its expiry, session and election binding.
+9.	System displays eligible candidates and ballot instructions.
+10.	Voter selects a candidate and reviews the confirmation screen.
+11.	Voter confirms submission.
+12.	Backend atomically enforces one-vote-per-voter-per-election and creates an anonymous ballot.
+13.	Existing blockchain integration records the ballot transaction and returns the required confirmation.
+14.	Only after the configured confirmation policy is satisfied does the application mark the vote as successfully recorded.
+15.	System generates a privacy-preserving receipt and sends confirmation notifications.
+6.10 Duplicate voting prevention and ballot secrecy
+•	Enforce one accepted ballot per eligible voter per election using server-side controls and database constraints, not frontend checks alone.
+•	Protect against concurrent submissions and replayed requests.
+•	Separate the identity/eligibility service from ballot content so the public ledger cannot associate a named voter with a candidate choice.
+•	Do not place voter name, voter ID, phone, email, face data or direct identity references in public blockchain transactions.
+•	Use privacy-preserving authorization tokens or equivalent unlinkable mechanisms appropriate to the existing architecture.
+•	Restrict administrator access to ballot data and ensure audit logs do not reveal vote choices.
+6.11 Existing blockchain integration
+Reuse and extend the existing blockchain implementation. Do not create a parallel, disconnected chain or replace the current ledger without explicit approval.
+•	Submit only the anonymous ballot payload or privacy-preserving commitment required by the existing design.
+•	Record transaction hash/ID, block number, timestamp and confirmation state.
+•	Maintain previous-hash linkage and Merkle-root updates.
+•	Continue integrity validation across blocks.
+•	Ensure successful voting transactions appear in the existing Mined Blocks, Chain Visualization and Ledger Block Registry where appropriate.
+•	Allow safe transaction inspection while hiding voter identity and vote choice.
+•	Keep the existing Solidity Contract section and existing tamper simulation.
+•	Clearly distinguish local/demo testnet data from real election data.
+6.12 Digital voting receipt
+After successful vote confirmation, generate a downloadable PDF receipt. The receipt is proof that a ballot was accepted, not proof of which candidate was selected.
+•	ElectraChain name and receipt heading.
+•	Unique receipt/reference number.
+•	Election name and election identifier.
+•	Constituency or election jurisdiction, where safe to disclose.
+•	Date/time of accepted submission.
+•	Voting status (Accepted/Confirmed according to the actual confirmation policy).
+•	Transaction ID/hash and block number, if available.
+•	Cryptographic receipt hash.
+•	QR code linking to a privacy-safe receipt verification page.
+•	No candidate choice, voter ID number, face image, OTP or other secret credential.
+•	Allow PDF download and printing.
+•	Allow receipt delivery to the verified email.
+•	Send a short SMS confirmation without revealing the selected candidate.
+•	Verify QR/receipt authenticity without exposing the ballot choice or linking identity to the vote.
+•	Do not issue a successful receipt before the transaction reaches the defined accepted state.
+6.13 SMS and email notifications
+Real delivery is required when the relevant provider credentials and approved sender configuration are supplied. A UI toast or locally generated message is not proof of delivery.
+Trigger	SMS content purpose	Email content purpose
+Registration completed	Registration acknowledgement	Registration details/status and next steps
+Mobile verification	OTP only	Not applicable unless email OTP is used
+Email verification	Optional short notice	Verification link/OTP
+Election scheduled	Election name, constituency, scheduled date/time and official link	Full election notice, source, schedule and official link
+Schedule changed/cancelled	Updated status/date and official link	Detailed change/cancellation notice
+Voting OTP	Fresh six-digit OTP and expiry guidance	Not applicable
+Vote accepted	Confirmation only; never candidate choice	Receipt and privacy-safe transaction confirmation
+
+•	Send election notices only for elections relevant to the voter's verified constituency/eligibility.
+•	Support configurable reminders, for example seven days and one day before the scheduled voting date, where permitted.
+•	Use background jobs/queues for scheduled notifications.
+•	Track provider message ID, queued/sent/delivered/failed status where the provider supports it.
+•	Retry transient failures safely without sending duplicate or misleading notices.
+•	Respect consent, notification preferences, applicable privacy rules and provider requirements.
+6.14 Voter dashboard additions
+•	My Profile, including gender and verified contact status.
+•	Identity Verification status and next steps.
+•	My Voter ID document status (do not expose it publicly).
+•	My Constituency and verification status.
+•	Upcoming Elections.
+•	Eligible Elections.
+•	Election details and official source.
+•	Voting Status and election history.
+•	My Receipts.
+•	Notification History and delivery status where available.
+6.15 Administrator dashboard additions
+Module	Required capability
+Voter management	Search/manage voter records with role-based access; view registration and verification states.
+Document review	Review OCR mismatches and uploaded documents through secure access; record review outcomes.
+Identity review	Review failed/flagged identity cases through an approved process; no unrestricted biometric browsing.
+Election management	Create, import, verify, schedule, update, cancel and publish election records.
+Constituency management	Maintain/import verified constituency records and source metadata.
+Candidate management	Add and approve candidates for the correct election/constituency.
+Notification management	Configure templates, schedules and provider status monitoring.
+Voting monitoring	View aggregate participation and operational status without exposing individual vote choices.
+Receipt verification	Verify receipt authenticity without revealing ballot content.
+Blockchain explorer	Inspect existing blocks and transactions with privacy-safe metadata.
+Audit logs	Review administrative actions, configuration changes and security events.
+
+7. Non-functional requirements
+Area	Requirement
+Security	HTTPS, secure authentication, role-based authorization, input validation, rate limits, secure secrets management and protection against common web vulnerabilities.
+Privacy	Data minimization, informed consent, purpose limitation, retention/deletion policy and separation of identity from ballot.
+Reliability	Graceful handling of provider, database, camera, network and blockchain failures.
+Performance	Registration, dashboard and election-list interactions should remain responsive under expected demo/production load.
+Accessibility	Keyboard support, readable contrast, clear instructions, camera alternatives and accessible error messages.
+Usability	Plain-language guidance, visible step progress and clear distinction between demo and verified real election data.
+Auditability	Timestamped, tamper-evident logs for important administrative and security actions without logging secrets.
+Compatibility	Support current desktop and mobile browsers used by the existing application.
+Maintainability	Modular additions that reuse existing architecture and avoid unnecessary rewrites.
+
+8. Suggested technical architecture
+The implementation team must first inspect the existing stack and adapt these logical components to it. This PRD does not mandate a framework replacement.
+Component	Responsibility
+Existing frontend	Retain current ElectraChain interface; add registration, verification, election, receipt and dashboard screens.
+Backend/API	Own validation, identity workflow, eligibility checks, OTP lifecycle, vote submission and authorization.
+Database	Store voter profile, contact verification state, election records, eligibility state, notification metadata and audit records.
+Private document storage	Store uploaded voter ID documents with access control, encryption and retention rules.
+OCR service	Extract text for comparison; OCR output alone is not authoritative proof of identity.
+Face/liveness service	Perform consent-based face comparison and liveness checks with tested thresholds and alternative review.
+SMS provider	Deliver real mobile OTPs and relevant notifications.
+Email provider	Verify email and send election notices/receipts.
+Election data source	Authorized API/feed or administrator-verified records with provenance.
+Existing EVM/Solidity layer	Record anonymous ballot transactions using the existing chain and contract design.
+Receipt service	Generate PDF and privacy-safe QR verification.
+Background worker	Schedule election reminders and retry eligible notification failures.
+
+9. Suggested data entities
+Names below are logical entities, not instructions to replace the current database schema. Map them to existing tables/collections after inspecting the code.
+Entity	Example fields
+Voter	id, full_name, date_of_birth, gender, voter_id_protected_reference, state, district, constituency_id, mobile, email, account_status, created_at
+ContactVerification	voter_id, mobile_verified_at, email_verified_at, verification_method
+IdentityDocument	voter_id, private_storage_key, file_type, upload_time, OCR status, review_status, retention_expiry
+FaceVerification	voter_id, consent_status, protected_template_reference, verification_result, liveness_result, timestamp, retention_expiry
+OTPChallenge	challenge_id, voter_id, election_id, session_id, secure_otp_hash, expiry, attempts, consumed_at, delivery_status
+Constituency	id, official_code, name, district, state, source_reference, verification_status
+Election	id, name, type, jurisdiction, constituency_ids, source_reference, start_at, end_at, status, verified_at
+Candidate	id, election_id, constituency_id, display_name, party/affiliation if applicable, approval_status
+Eligibility	voter_reference, election_id, eligibility_status, verification_source, checked_at
+BallotSubmission	opaque_submission_reference, election_id, anonymous_transaction_id, submission_status, timestamp
+Receipt	receipt_id, election_id, transaction_id, block_number, receipt_hash, QR verification reference, generated_at
+Notification	recipient_reference, channel, template, provider_message_id, status, sent_at, delivered_at, failure_code
+AuditLog	actor_id, action, target_reference, timestamp, outcome, metadata_without_secrets
+
+10. Error states and edge cases
+•	Camera permission denied or no camera available.
+•	Poor lighting, face not detected, multiple faces or face outside capture frame.
+•	Blink/liveness challenge fails or is inconclusive.
+•	Face comparison does not meet threshold.
+•	Voter ID file is unsupported, corrupt, too large or unreadable.
+•	OCR extraction fails or document details do not match form details.
+•	Official voter/constituency verification service is unavailable.
+•	Mobile OTP SMS fails, arrives late, expires or is entered incorrectly.
+•	OTP is replayed, reused or exceeds attempt limits.
+•	Email verification link expires or provider delivery fails.
+•	Election data source is unavailable, stale or unverified.
+•	Election is not yet open, has closed or is cancelled.
+•	Voter belongs to a different constituency.
+•	Voter has already voted or simultaneous duplicate submissions occur.
+•	Database/network failure during ballot submission.
+•	Blockchain transaction is pending, rejected or cannot be confirmed.
+•	Receipt generation or email delivery fails after a vote has been accepted.
+For every error, show a clear next step. Do not silently mark a failed operation as successful. If a vote has already been accepted but receipt delivery fails, preserve the accepted vote and allow the voter to retrieve the receipt later.
+11. Acceptance criteria and test plan
+ID	Test scenario	Expected result
+AC-01	Register with complete valid details including gender	Profile is created and gender is saved.
+AC-02	Use a supported voter ID prefix other than IND	Accepted only if it matches the applicable authoritative format/validation.
+AC-03	Use malformed or invalid voter ID	Rejected or flagged; never falsely marked officially verified.
+AC-04	Upload voter ID image/PDF	Secure upload, preview and OCR workflow operate.
+AC-05	OCR details mismatch registration	Flag for correction or authorized review.
+AC-06	Verify mobile number	Real SMS OTP is delivered and verified.
+AC-07	Verify email address	Real verification email is delivered and confirmed.
+AC-08	Face matches and liveness succeeds	Identity step passes subject to configured checks.
+AC-09	Face does not match or liveness fails	Ballot access is blocked and safe retry/review is offered.
+AC-10	Voting OTP is correct and current	OTP step succeeds.
+AC-11	Voting OTP is wrong, expired or reused	OTP step fails; ballot remains inaccessible.
+AC-12	SMS provider fails	No false success; retry/support path appears.
+AC-13	Election is unverified or fabricated	Not shown as a confirmed real election.
+AC-14	Election is verified and matches constituency	Election appears as eligible.
+AC-15	Constituency does not match	Voter cannot access that ballot.
+AC-16	Election is outside voting window	Voting is unavailable.
+AC-17	Voter attempts second vote	Duplicate submission is rejected server-side.
+AC-18	Vote is accepted	Anonymous transaction is recorded in existing blockchain flow.
+AC-19	Inspect blockchain transaction	Privacy-safe details are visible; identity and vote choice remain hidden.
+AC-20	Vote is confirmed	PDF receipt and QR verification reference are generated.
+AC-21	Receipt QR is scanned	Authenticity/status is verified without revealing candidate choice.
+AC-22	Election scheduled for eligible voter	Real SMS/email notice is sent and delivery state recorded.
+AC-23	Tamper simulation is run	Existing integrity warning behavior remains available.
+AC-24	Open existing explorer and contract views	Existing pages and functionality continue to work.
+AC-25	Regression test all existing routes and controls	No existing feature is removed or broken.
+
+12. Implementation phases
+Phase	Work	Completion gate
+0. Discovery and baseline	Inspect repository, stack, routes, database, contracts and current behavior; capture baseline tests.	Existing functionality inventory and regression baseline documented.
+1. Data and registration	Add fields including gender, voter ID upload, contact verification and secure storage.	Registration and contact verification work end-to-end.
+2. Identity assurance	OCR, face enrollment, camera capture, face matching, liveness and manual review.	Identity workflow tested with failure and fallback cases.
+3. Elections and eligibility	Election source/admin workflow, constituency validation, candidate management and status windows.	Only verified eligible elections are displayed.
+4. Voting security	Voting OTP, rate limits, one-vote enforcement and ballot secrecy.	No ballot access before all required checks pass.
+5. Blockchain and receipts	Connect accepted anonymous ballots to existing chain; receipt and QR verification.	Confirmed transaction produces privacy-safe receipt.
+6. Notifications	Real SMS/email providers, reminders, templates, delivery tracking and retries.	Test messages demonstrably delivered to controlled test accounts.
+7. Integration and regression	Voter/admin dashboards, accessibility, security review and existing feature regression.	All acceptance criteria pass; no existing feature broken.
+
+13. Definition of done
+•	All existing ElectraChain features identified in the source code and screenshots remain functional.
+•	Gender field is included in registration and stored in the voter profile.
+•	Voter ID upload, secure storage, OCR comparison and verification status work.
+•	Mobile and email ownership are verified using real delivery integrations.
+•	Face matching and liveness use the real camera and a documented, tested verification process.
+•	A fresh six-digit OTP is sent to the verified mobile number during every voting authentication flow.
+•	OTP expiry, attempt limits, resend cooldown and replay protection work server-side.
+•	Election records have a verified source or are clearly identified as administrator-entered/demo records.
+•	Constituency and election eligibility are checked server-side.
+•	Voting is available only in the configured election window.
+•	Duplicate voting is prevented under concurrent/replayed requests.
+•	Ballot identity separation is maintained.
+•	Accepted ballots use the existing blockchain integration.
+•	Receipt PDF and privacy-safe QR verification work.
+•	Real SMS/email election and voting notifications are delivered when provider credentials are configured.
+•	Failures are reported honestly; no fake success messages are used.
+•	Security, privacy, accessibility and regression tests pass.
+•	Implementation report lists completed features, provider credentials/configuration still needed, known limitations and test evidence.
+14. Critical legal, privacy and operational note
+This product specification describes a software prototype and does not establish that online voting is legally authorized for public elections. Before any real public election use, the responsible election authority and legal/security experts must approve the process, voter data source, biometric processing, ballot secrecy, auditability, accessibility, incident response and independent security certification. Official election data and voter-register access must be obtained lawfully. Face recognition and remote voting carry material risks and must not be represented as infallible.
+Demo mode must be visibly labelled. Testnet transactions, sample elections, mock voters and simulated provider responses must never be represented as official election activity or real message delivery.
+15. Master implementation instruction for the coding assistant
+You are modifying the EXISTING ElectraChain – Blockchain-Based Secure Online Voting System.
+
+Implement the complete requirements in this PRD as additive enhancements only.
+
+Before coding, inspect the entire existing repository, frontend, backend, database, API routes and Solidity/blockchain integration. Create an inventory of current features and establish regression tests.
+
+NON-NEGOTIABLE:
+- Do not delete, replace, redesign or break existing pages, components, navigation, themes, language options, demo persona, Citizen Guide, POS-Ledger, Block Explorer, Mined Blocks, Solidity Contract, chain visualization, ledger registry, block inspection, Merkle-root/integrity validation or tamper simulation.
+- Reuse the existing stack, architecture and blockchain implementation wherever possible.
+- Add gender, voter ID upload/validation, mobile/email verification, face matching with blink/liveness, fresh voting-time mobile OTP, verified election scheduling, constituency validation, candidate eligibility, anonymous ballot submission, PDF receipt/QR verification, real SMS/email notifications and the required dashboards.
+- Implement all security checks on the backend. Do not trust frontend-only checks.
+- Do not put voter identity, biometric data, OTPs or candidate choice in public blockchain records.
+- Do not invent election data or claim an external API/provider is connected unless it is actually configured and working.
+- Do not simulate successful face checks, OTP delivery, email delivery, vote acceptance or blockchain confirmation.
+- If credentials or authorized data access are unavailable, implement the integration boundary and clearly state what must be configured; do not fake success.
+- Work incrementally, preserve existing behavior and run regression tests after each phase.
+- Do not make unrelated design or feature changes.
+
+At completion, provide a report of existing features preserved, new features implemented, database/API changes, integrations and credentials required, test results, remaining limitations and any known defects.
+Appendix A. User-facing labels and status language
+Area	Suggested status labels
+Registration	Not submitted / Pending verification / Verified / Needs correction / Rejected
+Contact	Mobile unverified / Mobile verified / Email unverified / Email verified
+Identity	Not started / Camera permission needed / Checking liveness / Match successful / Review required / Failed
+Election	Draft / Pending verification / Upcoming / Scheduled / Active / Completed / Cancelled
+Voting	Not eligible / Eligible / Authentication required / OTP sent / OTP verified / Ballot submitted / Confirmed / Failed
+Notification	Queued / Sent / Delivered / Failed / Retry scheduled
+Receipt	Generating / Available / Verification successful / Verification unavailable
+
+Appendix B. Important product decisions to confirm before production
+•	Which official voter/election data provider or authorized integration will be used?
+•	Which SMS and email providers will be configured, and who will own the credentials?
+•	What is the approved voter ID validation source and supported ID format specification?
+•	What biometric vendor/model, threshold, consent process, retention policy and manual alternative will be approved?
+•	What is the exact existing blockchain contract flow and confirmation policy?
+•	Which election types are supported in the first release: demo/college elections, or an authorized public-election pilot?
+•	Who can act as election administrator and verification officer, and what approval workflow is required?
