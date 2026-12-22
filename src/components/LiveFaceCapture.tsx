@@ -26,6 +26,15 @@ interface LiveFaceCaptureProps {
     verificationId?: string;
     similarityScore?: number;
     votingAuthorizationToken?: string;
+    otpDelivery?: {
+      sent: boolean;
+      channel: 'email';
+      destinationMasked?: string;
+      provider?: string;
+      challengeId?: string;
+      expiresAt?: number;
+      message: string;
+    };
   }) => void;
 }
 
@@ -436,11 +445,14 @@ export const LiveFaceCapture: React.FC<LiveFaceCaptureProps> = ({
         if (ok && data?.success) {
           stopCamera();
           setStatusType('success');
-          setStatusMessage(data.reason || 'Face verified successfully. Redirecting to voting ballot...');
+          setStatusMessage(
+            data.reason || 'Face verified successfully. Enter the OTP sent to your registered email.'
+          );
           onSuccess({
             verificationId: data.verificationId,
             similarityScore: data.similarityScore,
-            votingAuthorizationToken: data.votingAuthorizationToken
+            votingAuthorizationToken: data.votingAuthorizationToken,
+            otpDelivery: data.otpDelivery
           });
         } else {
           setStatusType('error');
@@ -449,7 +461,9 @@ export const LiveFaceCapture: React.FC<LiveFaceCaptureProps> = ({
           } else if (data?.outcome === 'ineligible') {
             setStatusMessage(data?.reason || data?.message || 'Voter is not eligible or has already voted.');
           } else {
-            setStatusMessage('Face verification failed. Please try again');
+            setStatusMessage(
+              data?.reason || data?.message || 'Face verification failed. Please try again'
+            );
           }
         }
       }

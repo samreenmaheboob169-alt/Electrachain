@@ -2398,12 +2398,13 @@ export function createApiRouter() {
     const parsedFaces = Number(faceCount ?? 0);
     const parsedBlinks = Number(blinkCount ?? 0);
     const parsedMotion = Number(motionScore ?? 0);
-    const threshold = 0.62;
+    const threshold = 0.72;
 
     let outcome: 'passed' | 'retry_required' | 'photo_not_found' | 'ineligible' | 'failed' = 'failed';
     let livenessPassed = false;
     let similarity = 0;
     let reason = 'Face verification failed. Please try again';
+    let auditDetail = '';
     let votingAuthorizationToken: string | undefined;
 
     const hasStreamLiveness = parsedBlinks >= 2 && parsedMotion >= 0.0005;
@@ -2433,19 +2434,34 @@ export function createApiRouter() {
 
       if (!cmp.ok || !cmp.data) {
         releaseRateLimitSlot(`face_verify:${voter.id}`, rate.recordedAt);
-        console.warn('[biometric/verify] Reference photo comparison error:', cmp.errorMessage);
+        const errText = String(cmp.errorMessage || 'unknown');
+        console.warn('[biometric/verify] Reference photo comparison error:', errText);
+        const isTransient = /429|rate limit|quota|503|high demand|overloaded|timed out/i.test(errText);
         outcome = 'failed';
-        reason = 'Face verification failed. Please try again';
+        reason = isTransient
+          ? 'Face verification service is temporarily busy. Please wait a moment and try again.'
+          : 'Face verification failed. Please try again';
+        auditDetail = `provider_error=${errText}`;
       } else if (!cmp.data.voterIdHasFace) {
         outcome = 'photo_not_found';
         reason = 'Voter photo not found';
+        auditDetail = `voterIdHasFace=false | ${cmp.data.reason}`;
       } else if (!cmp.data.liveHasSingleFace || !cmp.data.isLikelyLivePerson) {
         outcome = 'failed';
         reason = 'Face verification failed. Please try again';
+        auditDetail = `liveHasSingleFace=${cmp.data.liveHasSingleFace} isLikelyLivePerson=${cmp.data.isLikelyLivePerson} | ${cmp.data.reason}`;
       } else {
         livenessPassed = hasStreamLiveness;
         similarity = Number(cmp.data.similarityScore.toFixed(4));
-        const facesMatch = (cmp.data.samePerson && similarity >= 0.52) || similarity >= 0.65;
+        const facesMatch =
+          cmp.data.voterIdHasFace === true &&
+          cmp.data.liveHasSingleFace === true &&
+          cmp.data.isLikelyLivePerson === true &&
+          cmp.data.samePerson === true &&
+          cmp.data.identityVerdict === 'MATCH' &&
+          similarity >= threshold;
+
+        auditDetail = `verdict=${cmp.data.identityVerdict} samePerson=${cmp.data.samePerson} score=${similarity} | mismatches=${cmp.data.mismatchedFeatures.join('; ') || 'none'} | ${cmp.data.reason}`;
 
         if (facesMatch) {
           const election = db.prepare('SELECT * FROM elections WHERE id = ?').get(String(electionId || '')) as
@@ -2462,11 +2478,11 @@ export function createApiRouter() {
               reason = elig.reasons[0] || 'Voter is not eligible or has already voted.';
             } else {
               outcome = 'passed';
-              reason = `Face verified against registered reference photo (${(similarity * 100).toFixed(1)}% match).`;
-              votingAuthorizationToken = issueVotingAuthGrant(voter.id, String(election.id), req.auth!.token);
+              reason = `Face verified against registered reference photo (${(similarity * 100).toFixed(1)}% match). Please enter the OTP sent to your registered email.`;
             }
           }
         } else {
+          console.warn(`[biometric/verify] Rejected mismatch for ${voter.epic_number}: ${auditDetail}`);
           outcome = 'failed';
           reason = 'Face verification failed. Please try again';
         }
@@ -2503,8 +2519,143 @@ export function createApiRouter() {
     addAuditLog(
       'FACE_VERIFICATION_CHECK',
       voter.epic_number,
-      `Outcome: ${outcome.toUpperCase()} | Blinks: ${parsedBlinks} | Similarity: ${(similarity * 100).toFixed(1)}%`
+      `Outcome: ${outcome.toUpperCase()} | Blinks: ${parsedBlinks} | Similarity: ${(similarity * 100).toFixed(1)}%${auditDetail ? ` | ${auditDetail.slice(0, 260)}` : ''}`
     );
+
+    let otpDelivery:
+      | {
+          sent: boolean;
+          channel: 'email';
+          destinationMasked?: string;
+          provider?: string;
+          challengeId?: string;
+          expiresAt?: number;
+          message: string;
+        }
+      | undefined;
+
+    if (outcome === 'passed' && electionId) {
+      const hasValidEmail = Boolean(voter.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(voter.email).trim()));
+      const providerCaps = getProviderStatus();
+      const policy = getOtpPolicy();
+      const targetElection = db.prepare('SELECT id, title FROM elections WHERE id = ?').get(String(electionId)) as
+        | { id: string; title: string }
+        | undefined;
+
+      if (!hasValidEmail) {
+        otpDelivery = {
+          sent: false,
+          channel: 'email',
+          message: 'No valid email address is registered on your voter profile.'
+        };
+      } else if (!providerCaps.email.configured) {
+        otpDelivery = {
+          sent: false,
+          channel: 'email',
+          destinationMasked: maskEmail(voter.email),
+          provider: providerCaps.email.provider,
+          message: 'Email gateway is not configured.'
+        };
+      } else if (targetElection) {
+        try {
+          const lastOtp = db
+            .prepare(
+              `SELECT challenge_id, expires_at, created_at, consumed_at, session_token FROM otp_challenges
+               WHERE voter_id = ? AND election_id = ? AND purpose = 'voting_otp'
+                 AND delivery_status IN ('sent', 'delivered', 'queued')
+               ORDER BY created_at DESC LIMIT 1`
+            )
+            .get(voter.id, targetElection.id) as
+            | { challenge_id?: string; expires_at?: number; created_at?: number; consumed_at?: number | null; session_token?: string }
+            | undefined;
+
+          const activeReusableChallenge =
+            lastOtp?.challenge_id &&
+            lastOtp.session_token === req.auth!.token &&
+            !lastOtp.consumed_at &&
+            Number(lastOtp.expires_at || 0) > Date.now()
+              ? lastOtp
+              : null;
+
+          const withinCooldown = Boolean(
+            activeReusableChallenge &&
+              lastOtp?.created_at &&
+              Date.now() - lastOtp.created_at < policy.cooldownSec * 1000
+          );
+
+          if (!withinCooldown) {
+            const challengeId = `votp-${crypto.randomUUID()}`;
+            const otp = generateSecureOtp();
+            const otpHash = hashOtp(challengeId, otp);
+            const now = Date.now();
+            const expiresAt = now + policy.expirySec * 1000;
+
+            db.prepare(
+              `UPDATE otp_challenges SET consumed_at = ?
+               WHERE voter_id = ? AND election_id = ? AND purpose = 'voting_otp' AND consumed_at IS NULL`
+            ).run(now, voter.id, targetElection.id);
+
+            const emailRes = await sendRealEmail({
+              voterId: voter.id,
+              toEmail: voter.email,
+              subject: `ElectraChain Voting Security OTP — ${targetElection.title}`,
+              text: `Hello ${voter.full_name},\n\nYour single-use ElectraChain Voting Security OTP for "${targetElection.title}" is: ${otp}\n\nThis code is valid for 5 minutes and bound strictly to your active voting session. Never share this code with anyone.`,
+              triggerType: 'voting_otp',
+              safeSummary: `Post-face-verification Email OTP sent for ${targetElection.id} (code redacted)`
+            });
+
+            db.prepare(`
+              INSERT INTO otp_challenges (
+                challenge_id, voter_id, election_id, session_token, purpose, channel,
+                otp_hash, expires_at, attempts, max_attempts, delivery_status, provider_message_id, consumed_at, created_at
+              ) VALUES (?, ?, ?, ?, 'voting_otp', 'email', ?, ?, 0, ?, ?, ?, ?, ?)
+            `).run(
+              challengeId,
+              voter.id,
+              targetElection.id,
+              req.auth!.token,
+              otpHash,
+              expiresAt,
+              policy.maxVerifyAttempts,
+              emailRes.delivered ? 'sent' : emailRes.status,
+              emailRes.providerMessageId || null,
+              emailRes.delivered ? null : now,
+              now
+            );
+
+            otpDelivery = {
+              sent: Boolean(emailRes.delivered),
+              channel: 'email',
+              destinationMasked: maskEmail(voter.email),
+              provider: emailRes.provider,
+              ...(emailRes.delivered ? { challengeId, expiresAt } : {}),
+              message: emailRes.delivered
+                ? `OTP sent to ${maskEmail(voter.email)} via ${emailRes.provider}.`
+                : emailRes.failureMessage || 'Email OTP delivery failed.'
+            };
+          } else {
+            otpDelivery = {
+              sent: true,
+              channel: 'email',
+              destinationMasked: maskEmail(voter.email),
+              provider: providerCaps.email.provider,
+              challengeId: activeReusableChallenge!.challenge_id,
+              expiresAt: Number(activeReusableChallenge!.expires_at),
+              message: `OTP was recently sent to ${maskEmail(voter.email)}. Enter the 6-digit code from your inbox.`
+            };
+          }
+        } catch (otpErr) {
+          console.warn('[biometric/verify] Non-fatal email OTP dispatch error:', otpErr);
+          otpDelivery = {
+            sent: false,
+            channel: 'email',
+            destinationMasked: maskEmail(voter.email),
+            provider: providerCaps.email.provider,
+            message: otpErr instanceof Error ? otpErr.message : 'Email OTP delivery error.'
+          };
+        }
+      }
+    }
 
     const statusCode =
       outcome === 'passed'
@@ -2523,6 +2674,7 @@ export function createApiRouter() {
       similarityScore: similarity,
       threshold,
       votingAuthorizationToken,
+      ...(otpDelivery ? { otpDelivery } : {}),
       reason,
       message: reason
     });
@@ -2634,32 +2786,14 @@ export function createApiRouter() {
     }
 
     const hasValidEmail = Boolean(voter.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(voter.email).trim()));
-    const hasValidMobile = Boolean(voter.mobile && String(voter.mobile).replace(/\D/g, '').length >= 10);
-    const targetChannel: 'sms' | 'email' | 'both' =
-      channel === 'both'
-        ? 'both'
-        : channel === 'sms'
-          ? 'sms'
-          : channel === 'email'
-            ? 'email'
-            : hasValidEmail && hasValidMobile
-              ? 'both'
-              : hasValidEmail
-                ? 'email'
-                : 'sms';
+    // Voting OTP is strictly restricted to the voter's already registered email address (no SMS/mobile dispatch).
+    const targetChannel: 'sms' | 'email' | 'both' = 'email';
+    void channel;
 
-    if ((targetChannel === 'email' || targetChannel === 'both') && !hasValidEmail) {
+    if (!hasValidEmail) {
       res.status(400).json({
         success: false,
         message: 'No valid email address is registered on your voter profile.'
-      });
-      return;
-    }
-
-    if ((targetChannel === 'sms' || targetChannel === 'both') && !hasValidMobile) {
-      res.status(400).json({
-        success: false,
-        message: 'No valid mobile number is registered on your voter profile.'
       });
       return;
     }
@@ -2696,60 +2830,39 @@ export function createApiRouter() {
     const providerCaps = getProviderStatus();
     const policy = getOtpPolicy();
 
-    // Preflight: return accurate separate statuses WITHOUT consuming OTP quota when no requested gateway is configured
-    const emailRequested = targetChannel === 'email' || targetChannel === 'both';
-    const smsRequested = targetChannel === 'sms' || targetChannel === 'both';
+    // Preflight: return accurate status WITHOUT consuming OTP quota when email gateway is not configured
     const emailReady = Boolean(providerCaps.email.configured);
-    const smsReady = Boolean(providerCaps.sms.configured);
 
-    if (
-      (targetChannel === 'email' && !emailReady) ||
-      (targetChannel === 'sms' && !smsReady) ||
-      (targetChannel === 'both' && !emailReady && !smsReady)
-    ) {
+    if (!emailReady) {
       const preflightEmailStatus = {
-        status: emailRequested ? ('unavailable' as const) : emailReady ? ('not_requested' as const) : ('unavailable' as const),
+        status: 'unavailable' as const,
         provider: providerCaps.email.provider,
         destinationMasked: hasValidEmail ? maskEmail(voter.email) : '',
-        message: emailReady
-          ? 'Email channel not requested'
-          : 'Email unavailable — configure GMAIL_USER + GMAIL_APP_PASSWORD (or SMTP / Resend)'
+        message: 'Email unavailable — configure GMAIL_USER + GMAIL_APP_PASSWORD (or SMTP / Resend)'
       };
       const preflightSmsStatus = {
-        status: smsRequested ? ('unavailable' as const) : smsReady ? ('not_requested' as const) : ('unavailable' as const),
+        status: 'not_requested' as const,
         provider: providerCaps.sms.provider,
-        destinationMasked: hasValidMobile ? maskMobile(voter.mobile) : '',
-        message: smsReady
-          ? 'SMS channel not requested'
-          : 'SMS unavailable — configure FAST2SMS_API_KEY (or MSG91 / Twilio)'
+        destinationMasked: '',
+        message: 'SMS OTP disabled — OTP is sent to registered email only'
       };
-
-      const msg =
-        targetChannel === 'both'
-          ? 'Both SMS and Email OTP gateways are unconfigured. Configure Gmail SMTP App Password (email) and/or Fast2SMS / MSG91 (SMS) in environment secrets or Admin Portal → Notifications & Gateways.'
-          : targetChannel === 'sms'
-            ? emailReady && hasValidEmail
-              ? 'SMS unavailable: no SMS gateway is configured. Select Email OTP fallback to receive your verification code by email.'
-              : 'SMS unavailable: no SMS gateway is configured (FAST2SMS_API_KEY, MSG91, or Twilio).'
-            : 'Email gateway not configured. Set GMAIL_USER + GMAIL_APP_PASSWORD (or SMTP / Resend) in backend secrets or Admin Portal → Notifications & Gateways.';
 
       res.status(503).json({
         success: false,
         channel: targetChannel,
         providerConfigured: false,
-        provider: targetChannel === 'email' ? providerCaps.email.provider : providerCaps.sms.provider,
+        provider: providerCaps.email.provider,
         deliveryStatus: 'unavailable',
         failureCode: 'PROVIDER_NOT_CONFIGURED',
-        destinationMasked: [smsRequested ? maskMobile(voter.mobile) : '', emailRequested ? maskEmail(voter.email) : '']
-          .filter(Boolean)
-          .join(' & '),
-        emailFallbackAvailable: Boolean(targetChannel === 'sms' && emailReady && hasValidEmail),
+        destinationMasked: maskEmail(voter.email),
+        emailFallbackAvailable: false,
         providerStatus: providerCaps,
         delivery: {
           email: preflightEmailStatus,
           sms: preflightSmsStatus
         },
-        message: msg
+        message:
+          'Email gateway not configured. Set GMAIL_USER + GMAIL_APP_PASSWORD (or SMTP / Resend) in backend secrets or Admin Portal → Notifications & Gateways.'
       });
       return;
     }
@@ -2799,83 +2912,37 @@ export function createApiRouter() {
        WHERE voter_id = ? AND election_id = ? AND purpose = 'voting_otp' AND consumed_at IS NULL`
     ).run(now, voter.id, election.id);
 
-    let emailDelivery: Awaited<ReturnType<typeof sendRealEmail>> | null = null;
-    let smsDelivery: Awaited<ReturnType<typeof sendRealSms>> | null = null;
+    const emailDelivery = await sendRealEmail({
+      voterId: voter.id,
+      toEmail: voter.email,
+      subject: `ElectraChain Voting Security OTP — ${election.title}`,
+      text: `Hello ${voter.full_name},\n\nYour single-use ElectraChain Voting Security OTP for "${election.title}" is: ${otp}\n\nThis code is valid for 5 minutes and bound strictly to your active voting session. Never share this code with anyone.`,
+      triggerType: 'voting_otp',
+      safeSummary: `Fresh voting-time Email OTP requested for ${election.id} (code redacted)`
+    });
+    const emailSent = Boolean(emailDelivery.delivered);
+    const anyDelivered = emailSent;
 
-    if (targetChannel === 'email' || targetChannel === 'both') {
-      emailDelivery = await sendRealEmail({
-        voterId: voter.id,
-        toEmail: voter.email,
-        subject: `ElectraChain Voting Security OTP — ${election.title}`,
-        text: `Hello ${voter.full_name},\n\nYour single-use ElectraChain Voting Security OTP for "${election.title}" is: ${otp}\n\nThis code is valid for 5 minutes and bound strictly to your active voting session. Never share this code with anyone.`,
-        triggerType: 'voting_otp',
-        safeSummary: `Fresh voting-time Email OTP requested for ${election.id} (code redacted)`
-      });
-    }
+    const emailStatus = {
+      status: emailDelivery.delivered ? ('sent' as const) : emailDelivery.status,
+      provider: emailDelivery.provider,
+      destinationMasked: maskEmail(voter.email),
+      message: emailDelivery.delivered
+        ? `Delivered via ${emailDelivery.provider}`
+        : emailDelivery.failureMessage || 'Email delivery failed.',
+      ...(emailDelivery.delivered ? {} : { error: emailDelivery.failureMessage })
+    };
 
-    if (targetChannel === 'sms' || targetChannel === 'both') {
-      smsDelivery = await sendRealSms({
-        voterId: voter.id,
-        toMobile: voter.mobile,
-        otpCode: otp,
-        body: `ElectraChain Voting OTP: ${otp}. Valid for 5 minutes for "${election.title}". Do not share this code.`,
-        triggerType: 'voting_otp',
-        safeSummary: `Fresh voting-time SMS OTP requested for ${election.id} (code redacted)`
-      });
-    }
+    const smsStatus = {
+      status: 'not_requested' as const,
+      provider: providerCaps.sms.provider,
+      destinationMasked: '',
+      message: 'SMS OTP disabled — OTP is sent to registered email only'
+    };
 
-    const emailSent = Boolean(emailDelivery?.delivered);
-    const smsSent = Boolean(smsDelivery?.delivered);
-    const anyDelivered = emailSent || smsSent;
-
-    const emailStatus = emailDelivery
-      ? {
-          status: emailDelivery.delivered ? ('sent' as const) : emailDelivery.status,
-          provider: emailDelivery.provider,
-          destinationMasked: maskEmail(voter.email),
-          message: emailDelivery.delivered
-            ? `Delivered via ${emailDelivery.provider}`
-            : emailDelivery.failureMessage || 'Email delivery failed.',
-          ...(emailDelivery.delivered ? {} : { error: emailDelivery.failureMessage })
-        }
-      : {
-          status: providerCaps.email.configured ? ('not_requested' as const) : ('unavailable' as const),
-          provider: providerCaps.email.provider,
-          destinationMasked: hasValidEmail ? maskEmail(voter.email) : '',
-          message: providerCaps.email.configured ? 'Email channel not requested' : 'Email provider not configured'
-        };
-
-    const smsStatus = smsDelivery
-      ? {
-          status: smsDelivery.delivered ? ('sent' as const) : smsDelivery.status,
-          provider: smsDelivery.provider,
-          destinationMasked: maskMobile(voter.mobile),
-          message: smsDelivery.delivered
-            ? `Delivered via ${smsDelivery.provider}`
-            : smsDelivery.failureMessage || 'SMS delivery failed.',
-          ...(smsDelivery.delivered ? {} : { error: smsDelivery.failureMessage })
-        }
-      : {
-          status: providerCaps.sms.configured ? ('not_requested' as const) : ('unavailable' as const),
-          provider: providerCaps.sms.provider,
-          destinationMasked: hasValidMobile ? maskMobile(voter.mobile) : '',
-          message: providerCaps.sms.configured ? 'SMS channel not requested' : 'SMS unavailable (not configured)'
-        };
-
-    const effectiveChannel: 'sms' | 'email' | 'both' =
-      emailSent && smsSent ? 'both' : emailSent ? 'email' : smsSent ? 'sms' : targetChannel;
-    const fallbackUsed: 'email' | 'sms' | null =
-      targetChannel === 'both' && emailSent && !smsSent
-        ? 'email'
-        : targetChannel === 'both' && smsSent && !emailSent
-          ? 'sms'
-          : null;
-
-    const primaryDelivery = emailSent
-      ? emailDelivery!
-      : smsSent
-        ? smsDelivery!
-        : smsDelivery || emailDelivery!;
+    const effectiveChannel = 'email' as const;
+    const fallbackUsed = null;
+    const primaryDelivery = emailDelivery;
 
     db.prepare(`
       INSERT INTO otp_challenges (
@@ -2898,31 +2965,20 @@ export function createApiRouter() {
     );
 
     if (!anyDelivered) {
-      if (!policy.isProduction || !(emailDelivery?.providerConfigured || smsDelivery?.providerConfigured)) {
+      if (!policy.isProduction || !emailDelivery.providerConfigured) {
         releaseRateLimitSlot(rateKey, rate.recordedAt);
       }
-      const anyConfigured = Boolean(emailDelivery?.providerConfigured || smsDelivery?.providerConfigured);
-      const failureDetails = [smsDelivery?.failureMessage, emailDelivery?.failureMessage]
-        .filter((v): v is string => Boolean(v))
-        .join(' | ');
       const friendlyMessage =
-        targetChannel === 'sms' && smsDelivery && !smsDelivery.providerConfigured
-          ? 'SMS unavailable: no SMS gateway is configured on the server. Select Email OTP fallback if email delivery is configured.'
-          : failureDetails || 'OTP delivery failed. Ballot access cannot be unlocked without confirmed OTP delivery.';
+        emailDelivery.failureMessage || 'Email OTP delivery failed. Ballot access cannot be unlocked without confirmed OTP delivery.';
 
-      res.status(anyConfigured ? 502 : 503).json({
+      res.status(emailDelivery.providerConfigured ? 502 : 503).json({
         success: false,
         channel: targetChannel,
-        providerConfigured: anyConfigured,
+        providerConfigured: Boolean(emailDelivery.providerConfigured),
         provider: primaryDelivery.provider,
         deliveryStatus: primaryDelivery.status,
         failureCode: primaryDelivery.failureCode,
-        destinationMasked: [
-          targetChannel === 'sms' || targetChannel === 'both' ? maskMobile(voter.mobile) : '',
-          targetChannel === 'email' || targetChannel === 'both' ? maskEmail(voter.email) : ''
-        ]
-          .filter(Boolean)
-          .join(' & '),
+        destinationMasked: maskEmail(voter.email),
         emailFallbackAvailable: Boolean(providerCaps.email.configured && hasValidEmail),
         providerStatus: providerCaps,
         delivery: {
@@ -2934,21 +2990,8 @@ export function createApiRouter() {
       return;
     }
 
-    const deliveredParts: string[] = [];
-    if (smsSent) deliveredParts.push(maskMobile(voter.mobile));
-    if (emailSent) deliveredParts.push(maskEmail(voter.email));
-    const deliveredDestMasked = deliveredParts.join(' & ');
-
-    const successMessage =
-      emailSent && smsSent
-        ? `OTP sent successfully to ${maskMobile(voter.mobile)} & ${maskEmail(voter.email)}. Expires in 5 minutes.`
-        : emailSent && targetChannel === 'both'
-          ? `OTP sent successfully to ${maskEmail(voter.email)} via ${emailDelivery!.provider} (Email OTP fallback; SMS ${smsStatus.status === 'unavailable' ? 'unavailable' : 'failed'}). Expires in 5 minutes.`
-          : smsSent && targetChannel === 'both'
-            ? `OTP sent successfully to ${maskMobile(voter.mobile)} via ${smsDelivery!.provider} (Email delivery ${emailStatus.status === 'unavailable' ? 'unavailable' : 'failed'}). Expires in 5 minutes.`
-            : emailSent
-              ? `OTP sent successfully to ${maskEmail(voter.email)} via ${emailDelivery!.provider}. Expires in 5 minutes.`
-              : `OTP sent successfully to ${maskMobile(voter.mobile)} via ${smsDelivery!.provider}. Expires in 5 minutes.`;
+    const deliveredDestMasked = maskEmail(voter.email);
+    const successMessage = `OTP sent successfully to ${deliveredDestMasked} via ${emailDelivery.provider}. Expires in 5 minutes.`;
 
     res.json({
       success: true,
@@ -2956,10 +2999,7 @@ export function createApiRouter() {
       channel: effectiveChannel,
       requestedChannel: targetChannel,
       fallbackUsed,
-      provider:
-        emailSent && smsSent
-          ? `${smsDelivery!.provider} + ${emailDelivery!.provider}`
-          : primaryDelivery.provider,
+      provider: primaryDelivery.provider,
       expiresAt,
       cooldownSeconds: policy.cooldownSec,
       deliveryStatus: 'sent',

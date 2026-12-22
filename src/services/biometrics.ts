@@ -23,7 +23,7 @@ export function captureVideoSnapshotBase64(video: HTMLVideoElement): string | nu
   if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
   const sw = video.videoWidth;
   const sh = video.videoHeight;
-  const targetW = 480;
+  const targetW = 640;
   const targetH = Math.max(240, Math.round((sh / Math.max(sw, 1)) * targetW));
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -32,7 +32,7 @@ export function captureVideoSnapshotBase64(video: HTMLVideoElement): string | nu
   if (!ctx) return null;
   ctx.drawImage(video, 0, 0, targetW, targetH);
   try {
-    return canvas.toDataURL('image/jpeg', 0.90);
+    return canvas.toDataURL('image/jpeg', 0.92);
   } catch {
     return null;
   }

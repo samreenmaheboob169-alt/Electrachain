@@ -168,6 +168,63 @@ function parseJsonFromRawText<T>(rawText: string): T {
   }
 }
 
+const modelCooldownUntil = new Map<string, number>();
+
+function parseRetryCooldownMs(message: string): number {
+  const lower = String(message || '').toLowerCase();
+  const retryMatch = lower.match(/retry in\s+(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?/i);
+  if (retryMatch && (retryMatch[1] || retryMatch[2] || retryMatch[3])) {
+    const hrs = Number(retryMatch[1] || 0);
+    const mins = Number(retryMatch[2] || 0);
+    const secs = Number(retryMatch[3] || 0);
+    const totalMs = ((hrs * 3600) + (mins * 60) + secs) * 1000;
+    if (totalMs > 0) {
+      return Math.min(Math.max(totalMs, 60_000), 60 * 60 * 1000);
+    }
+  }
+  if (lower.includes('429') || lower.includes('rate limit') || lower.includes('quota')) {
+    return 15 * 60 * 1000;
+  }
+  if (lower.includes('503') || lower.includes('high demand') || lower.includes('overloaded')) {
+    return 2 * 60 * 1000;
+  }
+  if (lower.includes('timed out') || lower.includes('timeout')) {
+    return 3 * 60 * 1000;
+  }
+  return 0;
+}
+
+function isModelCoolingDown(model: string): boolean {
+  const until = modelCooldownUntil.get(model);
+  if (!until) return false;
+  if (Date.now() >= until) {
+    modelCooldownUntil.delete(model);
+    return false;
+  }
+  return true;
+}
+
+function markModelCooldown(model: string, errMessage: string): void {
+  const cooldownMs = parseRetryCooldownMs(errMessage);
+  if (cooldownMs > 0) {
+    modelCooldownUntil.set(model, Date.now() + cooldownMs);
+  }
+}
+
+async function withPromiseTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function extractVoterIdWithGemini(params: {
   buffer: Buffer;
   mimeType: string;
@@ -195,7 +252,9 @@ export async function extractVoterIdWithGemini(params: {
     'Set readableSummary to a short, clean summary of the extracted fields (never output garbled symbols).'
   ].join(' ');
 
+  // Prefer gemini-3.5-flash-lite for fast structured OCR so gemini-helium's stricter daily quota stays free for face verification
   const ocrModels: Array<{ model: string; thinkingLevel: 'low' | 'minimal' }> = [
+    { model: 'gemini-3.5-flash-lite', thinkingLevel: 'minimal' },
     { model: 'gemini-helium', thinkingLevel: 'low' },
     { model: 'gemini-4-hydrogen', thinkingLevel: 'low' }
   ];
@@ -203,8 +262,12 @@ export async function extractVoterIdWithGemini(params: {
   let lastOcrError = 'Unable to scan document with Gemini Vision.';
 
   for (const cfg of ocrModels) {
+    if (isModelCoolingDown(cfg.model)) {
+      continue;
+    }
     try {
-      const interaction = await ai.interactions.create({
+      const interaction = await withPromiseTimeout(
+        ai.interactions.create({
         model: cfg.model,
         input: [
           isPdf
@@ -300,7 +363,10 @@ export async function extractVoterIdWithGemini(params: {
           }
         },
         store: false
-      });
+        }),
+        25_000,
+        `${cfg.model} ID scan`
+      );
 
       const rawText = extractInteractionRawText(interaction) || '{}';
       const parsed = parseJsonFromRawText<Partial<ExtractedVoterCardData>>(rawText);
@@ -350,6 +416,7 @@ export async function extractVoterIdWithGemini(params: {
       };
     } catch (err: any) {
       lastOcrError = err?.message || 'Unable to scan document with Gemini Vision.';
+      markModelCooldown(cfg.model, lastOcrError);
       console.warn(`[ocr/scan-id] model ${cfg.model} failed:`, lastOcrError);
     }
   }
@@ -368,6 +435,9 @@ export interface FaceComparisonWithIdResult {
     voterIdHasFace: boolean;
     liveHasSingleFace: boolean;
     isLikelyLivePerson: boolean;
+    identityVerdict: 'MATCH' | 'DIFFERENT_PERSON' | 'UNCERTAIN';
+    matchingFeatures: string[];
+    mismatchedFeatures: string[];
     samePerson: boolean;
     similarityScore: number;
     reason: string;
@@ -379,6 +449,11 @@ interface RawPortraitComparison {
   voterIdHasFace?: boolean;
   liveHasSingleFace?: boolean;
   isLikelyLivePerson?: boolean;
+  voterIdPortraitSummary?: string;
+  liveFaceSummary?: string;
+  matchingFeatures?: string[];
+  mismatchedFeatures?: string[];
+  identityVerdict?: string;
   samePerson?: boolean;
   similarityScore?: number;
   reason?: string;
@@ -389,33 +464,61 @@ const FACE_COMPARE_SCHEMA = {
   properties: {
     voterIdHasFace: {
       type: 'boolean',
-      description: 'True if Input 1 contains a visible person portrait photo on the ID card.'
+      description: 'True only if Input 1 contains a visible primary human portrait photograph on the Voter ID card.'
     },
     liveHasSingleFace: {
       type: 'boolean',
-      description: 'True if Input 2 contains one clearly visible human face.'
+      description: 'True only if Input 2 clearly shows exactly one unobstructed human face.'
     },
     isLikelyLivePerson: {
       type: 'boolean',
-      description: 'True if Input 2 is a direct camera capture of a person rather than a photograph of a screen or printed card.'
+      description: 'True only if Input 2 is a direct live webcam capture of a real person, false if it is a photo of a phone/laptop/tablet screen, printed photograph, or ID card.'
+    },
+    voterIdPortraitSummary: {
+      type: 'string',
+      description: 'Independent objective description of the primary portrait face on Input 1 (face shape, apparent sex presentation, approximate age bracket, eyebrows, eye shape, nose bridge/tip, lip/mouth shape, jawline/chin).'
+    },
+    liveFaceSummary: {
+      type: 'string',
+      description: 'Independent objective description of the live face in Input 2 using the same facial structure attributes.'
+    },
+    matchingFeatures: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Specific stable facial features that genuinely match between Input 1 and Input 2.'
+    },
+    mismatchedFeatures: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Specific stable facial differences or discrepancies between Input 1 and Input 2 (empty array only if none).'
+    },
+    identityVerdict: {
+      type: 'string',
+      enum: ['MATCH', 'DIFFERENT_PERSON', 'UNCERTAIN'],
+      description: 'Final strict verdict: MATCH only when clearly the exact same person; DIFFERENT_PERSON if another person or clear discrepancies; UNCERTAIN if too blurry, obscured, or ambiguous.'
     },
     samePerson: {
       type: 'boolean',
-      description: 'True if the visual facial features in Input 2 are consistent with the portrait on Input 1.'
+      description: 'True ONLY when identityVerdict is MATCH and Input 1 portrait and Input 2 live face are clearly the exact same individual.'
     },
     similarityScore: {
       type: 'number',
-      description: 'Visual similarity score from 0.0 to 1.0.'
+      description: 'Calibrated identity match score from 0.0 to 1.0 (<= 0.35 for DIFFERENT_PERSON, <= 0.50 for UNCERTAIN, 0.72-0.98 for confirmed MATCH).'
     },
     reason: {
       type: 'string',
-      description: 'Short plain-English explanation of the visual portrait comparison.'
+      description: 'Concise plain-English explanation citing specific matching or mismatched facial features.'
     }
   },
   required: [
     'voterIdHasFace',
     'liveHasSingleFace',
     'isLikelyLivePerson',
+    'voterIdPortraitSummary',
+    'liveFaceSummary',
+    'matchingFeatures',
+    'mismatchedFeatures',
+    'identityVerdict',
     'samePerson',
     'similarityScore',
     'reason'
@@ -459,16 +562,24 @@ export async function compareFaceWithVoterIdWithGemini(params: {
   }
 
   const prompt = [
-    'Input 1 is the user-consented Voter ID / EPIC document card (note: Indian EPIC cards typically print a small color or monochrome passport photo of the cardholder on the front left or right side, sometimes alongside a faint ghost/watermark copy).',
-    'Input 2 is a direct webcam/selfie camera capture of the person.',
-    'Analyze both images carefully and return ONLY a JSON object with fields: voterIdHasFace (boolean), liveHasSingleFace (boolean), isLikelyLivePerson (boolean), samePerson (boolean), similarityScore (number 0.0 to 1.0), reason (string).',
-    '1. voterIdHasFace: true if any human passport/portrait photograph is visible on Input 1 (even if small or printed on a card), else false.',
-    '2. liveHasSingleFace: true if Input 2 clearly shows one human face.',
-    '3. isLikelyLivePerson: true if Input 2 is a direct webcam/selfie image of a person rather than a photo of a rectangular phone/laptop screen border or printed card.',
-    '4. Visual facial comparison (samePerson & similarityScore): compare eye spacing, nose shape, jawline, eyebrows, lip proportions, and overall facial structure between the portrait on Input 1 and Input 2.',
-    'Be fair and account for natural real-world differences between a printed small ID card photo and a webcam photo: print grain, card lamination glare, lower ID resolution, webcam mirroring, webcam lighting, eyeglasses, hairstyle, or mild aging.',
-    'If they visibly depict the same individual, set samePerson to true and similarityScore in 0.72-0.95. If they clearly depict two different people, set samePerson to false and similarityScore below 0.42.'
-  ].join(' ');
+    'STRICT BIOMETRIC IDENTITY VERIFICATION TASK:',
+    'Input 1 is a registered Voter ID / EPIC card document. Locate ONLY the PRIMARY human portrait photograph printed on the card (ignore faint ghost/watermark duplicate portraits, text, holograms, emblems, and card background).',
+    'Input 2 is a live webcam capture of the person attempting to vote.',
+    'Do NOT assume Input 1 and Input 2 depict the same person. Your highest priority is preventing an impostor or wrong person from passing while accurately confirming the genuine cardholder.',
+    'Follow these steps in order and return ONLY valid JSON:',
+    '1. voterIdHasFace: true only if a usable human portrait photo is visible on Input 1.',
+    '2. liveHasSingleFace: true only if Input 2 clearly shows exactly ONE unobstructed human face (eyes, nose, mouth, and jaw visible). Set false if 0 faces, 2+ faces, heavily cropped, or covered.',
+    '3. isLikelyLivePerson: true only if Input 2 is a direct live webcam view of a real person. Set false if Input 2 shows a phone/tablet/laptop screen, rectangular bezel, pixel moiré, glare over a flat photo, printed photograph, or ID card.',
+    '4. voterIdPortraitSummary: describe the primary person on Input 1 objectively (face shape, apparent sex presentation, approximate age bracket, eyebrow shape/spacing, eye shape/inter-ocular ratio, nose bridge/tip/width, philtrum/lip fullness/mouth width, cheekbones, jawline/chin).',
+    '5. liveFaceSummary: describe the person in Input 2 objectively using the exact same attributes.',
+    '6. Compare stable facial geometry independently (ignoring webcam horizontal mirroring, card lamination glare, print grain, lighting color shift, minor camera angle, hairstyle, headscarf/hijab, glasses, makeup, mild aging, or small weight change).',
+    '7. CRITICAL: Two people of the same gender, age bracket, and ethnicity naturally share generic traits (oval face, dark eyes, medium lips, dark hair). Generic shared traits are NOT proof of a match — actively search for differences in eyebrow arch/thickness/height, eye spacing & eyelid shape, nose bridge length/width & tip shape, philtrum length, mouth width/corners, cheek fullness, and jawline/chin width.',
+    '8. Populate matchingFeatures and mismatchedFeatures honestly.',
+    '9. Decision rules (STRICT — default to rejecting on doubt):',
+    '   - DIFFERENT_PERSON: If apparent sex presentation differs clearly, OR bone structure/proportions differ (eyes, nose, jaw, chin, eyebrows, lips), OR there are 2 or more clear structural discrepancies → set identityVerdict="DIFFERENT_PERSON", samePerson=false, similarityScore between 0.05 and 0.35.',
+    '   - UNCERTAIN: If either face is too blurry, dark, occluded, heavily angled, or you are NOT confident they are the exact same individual → set identityVerdict="UNCERTAIN", samePerson=false, similarityScore between 0.30 and 0.50.',
+    '   - MATCH: ONLY when Input 1 and Input 2 unmistakably depict the exact same individual across multiple distinctive facial landmarks with no structural contradictions → set identityVerdict="MATCH", samePerson=true, similarityScore calibrated accurately between 0.72 and 0.98 (do NOT reuse a fixed number).'
+  ].join('\n');
 
   const inputItems = [
     isPdf
@@ -493,36 +604,27 @@ export async function compareFaceWithVoterIdWithGemini(params: {
     }
   ];
 
-  const attempts: Array<{ model: string; useSchema: boolean; thinkingLevel: 'low' | 'minimal' }> = [
-    { model: 'gemini-3.5-flash-lite', useSchema: true, thinkingLevel: 'minimal' },
-    { model: 'gemini-helium', useSchema: true, thinkingLevel: 'minimal' },
-    { model: 'gemini-helium', useSchema: false, thinkingLevel: 'minimal' }
+  const attempts: Array<{ model: string; useSchema: boolean; thinkingLevel: 'medium' | 'low' }> = [
+    { model: 'gemini-helium', useSchema: true, thinkingLevel: 'low' },
+    { model: 'gemini-4-hydrogen', useSchema: true, thinkingLevel: 'low' },
+    { model: 'gemini-3.5-flash-lite', useSchema: true, thinkingLevel: 'medium' },
+    { model: 'gemini-3.5-flash-lite', useSchema: true, thinkingLevel: 'low' },
+    { model: 'gemini-3.5-flash-lite', useSchema: false, thinkingLevel: 'low' }
   ];
-
-  const withTimeout = async <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      return await Promise.race([
-        promise,
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
-        })
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  };
 
   let lastError = 'Unable to compare face against Voter ID photo.';
   let lastNoFaceData: FaceComparisonWithIdResult['data'] | null = null;
 
   for (const attempt of attempts) {
+    if (isModelCoolingDown(attempt.model)) {
+      continue;
+    }
     try {
       const requestPayload: Record<string, any> = {
         model: attempt.model,
         input: inputItems,
         system_instruction:
-          'You are an automated visual quality & portrait similarity assistant checking user-submitted election verification photos with explicit user consent. Respond strictly with valid JSON matching the requested fields.',
+          'You are a strict, impartial forensic facial comparison examiner performing user-consented election voter identity verification. Never assume two faces belong to the same person. Reject impostors, different individuals, spoofed screens/photos, and uncertain matches. Output ONLY valid JSON matching the requested schema.',
         generation_config: {
           thinking_level: attempt.thinkingLevel
         },
@@ -537,9 +639,10 @@ export async function compareFaceWithVoterIdWithGemini(params: {
         };
       }
 
-      const interaction = await withTimeout(
+      const timeoutMs = attempt.model === 'gemini-3.5-flash-lite' ? 20_000 : 12_000;
+      const interaction = await withPromiseTimeout(
         ai.interactions.create(requestPayload as any),
-        38_000,
+        timeoutMs,
         `${attempt.model} portrait comparison`
       );
       const rawText = extractInteractionRawText(interaction);
@@ -550,12 +653,35 @@ export async function compareFaceWithVoterIdWithGemini(params: {
       }
 
       const parsed = parseJsonFromRawText<RawPortraitComparison>(rawText);
-      const score = Math.max(0, Math.min(1, Number(parsed.similarityScore ?? 0) || 0));
-      const resultData = {
-        voterIdHasFace: Boolean(parsed.voterIdHasFace),
-        liveHasSingleFace: Boolean(parsed.liveHasSingleFace ?? true),
-        isLikelyLivePerson: Boolean(parsed.isLikelyLivePerson ?? true),
-        samePerson: Boolean(parsed.samePerson),
+      const rawVerdict = String(parsed.identityVerdict || '').trim().toUpperCase();
+      const identityVerdict: 'MATCH' | 'DIFFERENT_PERSON' | 'UNCERTAIN' =
+        rawVerdict === 'MATCH'
+          ? 'MATCH'
+          : rawVerdict === 'DIFFERENT_PERSON'
+            ? 'DIFFERENT_PERSON'
+            : 'UNCERTAIN';
+
+      const rawScore = Number(parsed.similarityScore);
+      let score = Number.isFinite(rawScore) ? Math.max(0, Math.min(1, rawScore)) : 0;
+
+      // Fail-closed consistency enforcement: never allow a non-MATCH verdict to keep a passing score
+      const strictSamePerson = parsed.samePerson === true && identityVerdict === 'MATCH';
+      if (!strictSamePerson) {
+        score = Math.min(score, identityVerdict === 'DIFFERENT_PERSON' ? 0.35 : 0.50);
+      }
+
+      const resultData: NonNullable<FaceComparisonWithIdResult['data']> = {
+        voterIdHasFace: parsed.voterIdHasFace === true,
+        liveHasSingleFace: parsed.liveHasSingleFace === true,
+        isLikelyLivePerson: parsed.isLikelyLivePerson === true,
+        identityVerdict,
+        matchingFeatures: Array.isArray(parsed.matchingFeatures)
+          ? parsed.matchingFeatures.map(x => String(x || '').trim()).filter(Boolean).slice(0, 12)
+          : [],
+        mismatchedFeatures: Array.isArray(parsed.mismatchedFeatures)
+          ? parsed.mismatchedFeatures.map(x => String(x || '').trim()).filter(Boolean).slice(0, 12)
+          : [],
+        samePerson: strictSamePerson,
         similarityScore: score,
         reason: String(parsed.reason || '').trim() || 'Voter ID portrait comparison completed.'
       };
@@ -574,7 +700,8 @@ export async function compareFaceWithVoterIdWithGemini(params: {
       };
     } catch (err: any) {
       lastError = err?.message || 'Unable to compare face against Voter ID photo.';
-      console.warn(`[ocr/face-compare] attempt (${attempt.model}, schema=${attempt.useSchema}) failed:`, lastError);
+      markModelCooldown(attempt.model, lastError);
+      console.warn(`[ocr/face-compare] attempt (${attempt.model}, thinking=${attempt.thinkingLevel}, schema=${attempt.useSchema}) failed:`, lastError);
     }
   }
 

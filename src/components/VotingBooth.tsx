@@ -86,8 +86,9 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
   const [copiedReceipt, setCopiedReceipt] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
 
-  // Server-enforced Eligibility & Face Verification State
+  // Server-enforced Eligibility, Face Verification & Registered Email OTP State
   const ballotSectionRef = useRef<HTMLDivElement | null>(null);
+  const otpSectionRef = useRef<HTMLDivElement | null>(null);
   const [eligibility, setEligibility] = useState<EligibilityResult | null>(null);
   const [serverTimeIso, setServerTimeIso] = useState<string>('');
   const [faceVerificationId, setFaceVerificationId] = useState<string | null>(null);
@@ -95,6 +96,20 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
   const [votingAuthToken, setVotingAuthToken] = useState<string | null>(null);
   const [officerUnlocking, setOfficerUnlocking] = useState(false);
   const [officerUnlockError, setOfficerUnlockError] = useState<string | null>(null);
+
+  // Post-face-verification Registered Email OTP State (Email Only)
+  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpDestinationMasked, setOtpDestinationMasked] = useState<string>('');
+  const [otpProvider, setOtpProvider] = useState<string>('');
+  const [otpSent, setOtpSent] = useState<boolean>(false);
+  const [otpCode, setOtpCode] = useState<string>('');
+  const [otpSending, setOtpSending] = useState<boolean>(false);
+  const [otpVerifying, setOtpVerifying] = useState<boolean>(false);
+  const [otpError, setOtpError] = useState<string>('');
+  const [otpStatusMessage, setOtpStatusMessage] = useState<string>('');
+  const [otpCooldownSec, setOtpCooldownSec] = useState<number>(0);
+  const [otpNowMs, setOtpNowMs] = useState<number>(() => Date.now());
 
   // Confirmed Receipt + QR + Delivery Status
   const [voteReceipt, setVoteReceipt] = useState<VotingReceiptRecord | null>(null);
@@ -164,9 +179,27 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
     setFaceVerificationId(null);
     setVotingAuthToken(null);
     setOfficerUnlockError(null);
+    setOtpChallengeId(null);
+    setOtpExpiresAt(null);
+    setOtpDestinationMasked('');
+    setOtpProvider('');
+    setOtpSent(false);
+    setOtpCode('');
+    setOtpError('');
+    setOtpStatusMessage('');
+    setOtpCooldownSec(0);
     setErrorMessage('');
     fetchEligibility();
   }, [fetchEligibility, currentUser?.faceReviewStatus]);
+
+  useEffect(() => {
+    if (otpCooldownSec <= 0 && (!otpExpiresAt || votingAuthToken)) return;
+    const timer = window.setInterval(() => {
+      setOtpNowMs(Date.now());
+      setOtpCooldownSec(prev => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [otpCooldownSec, otpExpiresAt, votingAuthToken]);
 
   const hasVotedInThisElection =
     Boolean(eligibility?.alreadyVoted) ||
@@ -201,6 +234,82 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
     }
   };
 
+  const handleSendEmailOtp = async () => {
+    if (!currentUser || !selectedElectionId) return;
+    setOtpSending(true);
+    setOtpError('');
+    setOtpStatusMessage('');
+    try {
+      const { ok, data } = await apiRequest<any>('/api/voting/otp/send', {
+        method: 'POST',
+        body: {
+          electionId: selectedElectionId,
+          faceVerificationId: faceVerificationId || undefined,
+          channel: 'email'
+        }
+      });
+      if (ok && data?.success) {
+        setOtpSent(true);
+        setOtpChallengeId(data.challengeId || null);
+        setOtpExpiresAt(data.expiresAt || null);
+        setOtpDestinationMasked(data.destinationMasked || '');
+        setOtpProvider(data.provider || 'Gmail SMTP');
+        setOtpCooldownSec(Number(data.cooldownSeconds || 30));
+        setOtpStatusMessage(data.message || 'OTP sent to your registered email address.');
+        setOtpNowMs(Date.now());
+      } else {
+        if (data?.cooldownRemainingSec) {
+          setOtpCooldownSec(Number(data.cooldownRemainingSec));
+        }
+        setOtpError(data?.message || 'Unable to send email OTP. Please try again.');
+      }
+    } catch {
+      setOtpError('Network error while sending email OTP. Please try again.');
+    } finally {
+      setOtpSending(false);
+    }
+  };
+
+  const handleVerifyEmailOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!otpChallengeId) {
+      setOtpError('No active email OTP found. Click Resend Email OTP to receive a fresh code.');
+      return;
+    }
+    const cleanOtp = otpCode.trim().replace(/\D+/g, '');
+    if (cleanOtp.length !== 6) {
+      setOtpError('Please enter the 6-digit OTP sent to your registered email.');
+      return;
+    }
+    setOtpVerifying(true);
+    setOtpError('');
+    try {
+      const { ok, data } = await apiRequest<any>('/api/voting/otp/verify', {
+        method: 'POST',
+        body: {
+          challengeId: otpChallengeId,
+          electionId: selectedElectionId,
+          otp: cleanOtp
+        }
+      });
+      if (ok && data?.success && data.votingAuthorizationToken) {
+        setVotingAuthToken(data.votingAuthorizationToken);
+        setOtpCode('');
+        setOtpStatusMessage('');
+        setOtpError('');
+        setTimeout(() => {
+          ballotSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+      } else {
+        setOtpError(data?.message || 'Invalid or expired email OTP. Please try again.');
+      }
+    } catch {
+      setOtpError('Network error while verifying email OTP. Please try again.');
+    } finally {
+      setOtpVerifying(false);
+    }
+  };
+
   const handleSelectCandidate = (candidateId: string) => {
     if (!canInteractWithBallot) return;
     setSelectedCandidateId(candidateId);
@@ -217,7 +326,11 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
       return;
     }
     if (!securityGatesCleared) {
-      setErrorMessage('Complete Live Face Verification before casting your ballot.');
+      setErrorMessage(
+        faceVerified
+          ? 'Verify the 6-digit OTP sent to your registered email before casting your ballot.'
+          : 'Complete Live Face Verification and Registered Email OTP before casting your ballot.'
+      );
       return;
     }
     if (!selectedCandidateId) {
@@ -355,7 +468,7 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
           Secure Remote Voting Booth
         </h1>
         <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 max-w-xl mx-auto">
-          Guided verification: Constituency &amp; Eligibility Check → Voter ID Live Face Verification → Anonymous Blockchain Ballot.
+          Guided verification: Constituency &amp; Eligibility Check → Voter ID Live Face Verification → Registered Email OTP → Anonymous Blockchain Ballot.
         </p>
       </div>
 
@@ -363,28 +476,33 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
       {(() => {
         const eligiblePassed = Boolean(currentUser && serverEligible && !hasVotedInThisElection);
         const receiptIssued = Boolean(voteReceipt);
+        const isOfficerManual = Boolean(currentUser?.faceReviewStatus === 'manual_approved' && !faceVerificationId);
         const gate1Done = eligiblePassed || hasVotedInThisElection || receiptIssued;
-        const gate2Done = (gate1Done && Boolean(votingAuthToken)) || hasVotedInThisElection || receiptIssued;
-        const gate3Done = hasVotedInThisElection || receiptIssued;
-        const gate4Done = receiptIssued;
+        const gate2Done = (gate1Done && (faceVerified || Boolean(votingAuthToken))) || hasVotedInThisElection || receiptIssued;
+        const gate3Done = (gate2Done && (Boolean(votingAuthToken) || isOfficerManual)) || hasVotedInThisElection || receiptIssued;
+        const gate4Done = hasVotedInThisElection || receiptIssued;
+        const gate5Done = receiptIssued;
 
         const isBlocked = Boolean(currentUser && !serverEligible && !hasVotedInThisElection && !receiptIssued);
 
         const activeStep = receiptIssued
-          ? 4
+          ? 5
           : hasVotedInThisElection
-            ? 4
+            ? 5
             : !currentUser || !serverEligible
               ? 1
-              : !votingAuthToken
+              : !faceVerified && !votingAuthToken
                 ? 2
-                : 3;
+                : !votingAuthToken
+                  ? 3
+                  : 4;
 
         const steps = [
           { id: 1, label: 'Eligibility', sub: 'Roll & Constituency', done: gate1Done, blocked: isBlocked },
           { id: 2, label: 'Face Verification', sub: 'Voter ID & Live Match', done: gate2Done, blocked: false },
-          { id: 3, label: 'Cast Ballot', sub: 'Select & Confirm', done: gate3Done, blocked: false },
-          { id: 4, label: 'Receipt', sub: 'Chain Proof', done: gate4Done, blocked: false }
+          { id: 3, label: 'Email OTP', sub: 'Registered Inbox', done: gate3Done, blocked: false },
+          { id: 4, label: 'Cast Ballot', sub: 'Select & Confirm', done: gate4Done, blocked: false },
+          { id: 5, label: 'Receipt', sub: 'Chain Proof', done: gate5Done, blocked: false }
         ];
 
         const completedCount = steps.filter(s => s.done).length;
@@ -398,11 +516,15 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
               ? 'Complete — save or print your cryptographic receipt below.'
               : isBlocked
                 ? eligibility?.reasons?.[0] || 'Resolve eligibility requirements shown below to proceed.'
-                : !votingAuthToken
-                  ? 'Next: Enter your Voter ID and complete live face verification to unlock voting.'
-                  : selectedCandidateId
-                    ? 'Ready: Review your choice and click Cast Confidential Vote below.'
-                    : 'Next: Select your preferred candidate from Ballot Paper #01 below.';
+                : !faceVerified && !votingAuthToken
+                  ? 'Next: Enter your Voter ID and complete live face verification to receive your email OTP.'
+                  : !votingAuthToken
+                    ? isOfficerManual
+                      ? 'Next: Click Unlock Ballot to confirm officer approval.'
+                      : 'Next: Enter the 6-digit OTP sent to your registered email to unlock the ballot.'
+                    : selectedCandidateId
+                      ? 'Ready: Review your choice and click Cast Confidential Vote below.'
+                      : 'Next: Select your preferred candidate from Ballot Paper #01 below.';
 
         return (
           <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
@@ -423,7 +545,7 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
                 className="hidden sm:block absolute top-4 left-6 h-0.5 bg-emerald-500 rounded-full transition-all duration-500"
                 style={{ width: `calc(${Math.max(0, Math.min(100, ((activeStep - 1) / (steps.length - 1)) * 100))}% - 24px)` }}
               />
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 relative z-10">
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 relative z-10">
                 {steps.map(s => {
                   const isActive = !s.done && !s.blocked && s.id === activeStep;
                   return (
@@ -667,27 +789,151 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
                 )}
               </div>
             ) : (
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
-                    <Camera className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                    <span>Live Face Verification Against Registered Voter ID Photo</span>
-                  </span>
-                </div>
-                <LiveFaceCapture
-                  mode="verify"
-                  electionId={selectedElectionId}
-                  onSuccess={res => {
-                    setFaceVerified(true);
-                    setFaceVerificationId(res.verificationId || null);
-                    if (res.votingAuthorizationToken) {
-                      setVotingAuthToken(res.votingAuthorizationToken);
-                      setTimeout(() => {
-                        ballotSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                      }, 120);
-                    }
-                  }}
-                />
+              <div className="space-y-3">
+                {!faceVerified ? (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Camera className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                        <span>Live Face Verification Against Registered Voter ID Photo</span>
+                      </span>
+                    </div>
+                    <LiveFaceCapture
+                      mode="verify"
+                      electionId={selectedElectionId}
+                      onSuccess={res => {
+                        setFaceVerified(true);
+                        setFaceVerificationId(res.verificationId || null);
+                        setOtpError('');
+                        setOtpCode('');
+                        if (res.otpDelivery) {
+                          setOtpSent(Boolean(res.otpDelivery.sent));
+                          setOtpChallengeId(res.otpDelivery.challengeId || null);
+                          setOtpExpiresAt(res.otpDelivery.expiresAt || null);
+                          setOtpDestinationMasked(res.otpDelivery.destinationMasked || '');
+                          setOtpProvider(res.otpDelivery.provider || 'Gmail SMTP');
+                          setOtpNowMs(Date.now());
+                          if (res.otpDelivery.sent) {
+                            setOtpStatusMessage(res.otpDelivery.message);
+                            setOtpCooldownSec(30);
+                          } else {
+                            setOtpError(res.otpDelivery.message || 'Could not send OTP email. Click Resend Email OTP.');
+                          }
+                        }
+                        if (res.votingAuthorizationToken) {
+                          setVotingAuthToken(res.votingAuthorizationToken);
+                          setTimeout(() => {
+                            ballotSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                          }, 120);
+                        } else {
+                          setTimeout(() => {
+                            otpSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                          }, 120);
+                        }
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <div className="p-3.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-500/30 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 flex-shrink-0" />
+                      <span className="font-bold">Face Verification Passed — Complete Registered Email OTP Below</span>
+                    </div>
+                    <span className="px-2.5 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/20 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold">
+                      Step 2 Done
+                    </span>
+                  </div>
+                )}
+                {faceVerified && !votingAuthToken && (
+                  <div
+                    ref={otpSectionRef}
+                    className="mt-4 bg-white dark:bg-slate-900 border-2 border-blue-300 dark:border-blue-500/40 rounded-2xl p-5 space-y-4 shadow-md"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-500/20 text-blue-700 dark:text-blue-400 flex items-center justify-center flex-shrink-0">
+                          <Mail className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            Step 3: Registered Email OTP Verification
+                          </h3>
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
+                            Face verification passed. Enter the 6-digit OTP sent to your registered email address
+                            {otpDestinationMasked ? ` (${otpDestinationMasked})` : ''} — email only, no SMS OTP.
+                          </p>
+                        </div>
+                      </div>
+                      {otpExpiresAt && otpExpiresAt > otpNowMs && (
+                        <span className="px-2.5 py-1 rounded-full bg-blue-50 dark:bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-500/30 text-[11px] font-mono font-semibold">
+                          Expires in {String(Math.floor((otpExpiresAt - otpNowMs) / 60000)).padStart(2, '0')}:
+                          {String(Math.floor(((otpExpiresAt - otpNowMs) % 60000) / 1000)).padStart(2, '0')}
+                        </span>
+                      )}
+                    </div>
+
+                    {otpStatusMessage && otpSent && !otpError && (
+                      <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 text-xs flex items-center gap-2 font-medium">
+                        <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                        <span>
+                          {otpStatusMessage}
+                          {otpProvider ? ` (Delivered via ${otpProvider})` : ''}
+                        </span>
+                      </div>
+                    )}
+
+                    {otpError && (
+                      <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-rose-800 dark:text-rose-300 text-xs flex items-center gap-2 font-semibold">
+                        <AlertCircle className="w-4 h-4 flex-shrink-0" />
+                        <span>{otpError}</span>
+                      </div>
+                    )}
+
+                    <form onSubmit={handleVerifyEmailOtp} className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={otpCode}
+                        onChange={e => {
+                          setOtpCode(e.target.value.replace(/\D+/g, '').slice(0, 6));
+                          if (otpError) setOtpError('');
+                        }}
+                        placeholder="Enter 6-digit Email OTP"
+                        className="flex-1 bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl px-4 py-2.5 text-sm font-mono font-bold tracking-[0.25em] text-center sm:text-left text-slate-900 dark:text-white focus:outline-none focus:border-blue-600"
+                      />
+                      <button
+                        type="submit"
+                        disabled={otpVerifying || otpCode.trim().length !== 6 || !otpChallengeId}
+                        className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:cursor-not-allowed text-white font-bold text-xs inline-flex items-center justify-center gap-2 shadow-sm"
+                      >
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>{otpVerifying ? 'Verifying OTP...' : 'Verify Email OTP & Unlock Ballot'}</span>
+                      </button>
+                    </form>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>Check your inbox and spam/junk folder for the ElectraChain security email.</span>
+                      <button
+                        type="button"
+                        disabled={otpSending || otpCooldownSec > 0}
+                        onClick={handleSendEmailOtp}
+                        className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 text-slate-800 dark:text-slate-200 font-semibold inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${otpSending ? 'animate-spin' : ''}`} />
+                        <span>
+                          {otpSending
+                            ? 'Sending Email OTP...'
+                            : otpCooldownSec > 0
+                              ? `Resend OTP in ${otpCooldownSec}s`
+                              : otpSent
+                                ? 'Resend Email OTP'
+                                : 'Send Email OTP'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )
           ) : (
@@ -698,10 +944,10 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
                   <p className="font-bold">
                     {currentUser.faceReviewStatus === 'manual_approved' && !faceVerificationId
                       ? 'Identity Verified by Officer Approval — Ballot Unlocked'
-                      : 'Face Verification Passed — Voting Ballot Unlocked'}
+                      : 'Face Verification & Registered Email OTP Verified — Ballot Unlocked'}
                   </p>
                   <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
-                    Your live camera capture matched your registered Voter ID photo. Select your candidate below to cast your vote.
+                    Your live camera capture matched your registered Voter ID photo and your email OTP was verified. Select your candidate below to cast your vote.
                   </p>
                 </div>
               </div>
@@ -728,7 +974,11 @@ export const VotingBooth: React.FC<VotingBoothProps> = ({
             <h2 className="text-lg font-bold text-slate-900 dark:text-white flex items-center gap-2">
               <span>Select Your Candidate</span>
               <span className="text-xs text-slate-500 dark:text-slate-400 font-normal">
-                {canInteractWithBallot ? '(Tap candidate to select)' : '(Complete face verification above to unlock ballot)'}
+                {canInteractWithBallot
+                  ? '(Tap candidate to select)'
+                  : faceVerified
+                    ? '(Verify the registered email OTP above to unlock ballot)'
+                    : '(Complete face verification & email OTP above to unlock ballot)'}
               </span>
             </h2>
             <span className="text-[11px] text-amber-700 dark:text-amber-400 font-mono font-semibold">Ballot Paper #01</span>
